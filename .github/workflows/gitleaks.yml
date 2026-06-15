@@ -1,0 +1,17 @@
+# CI secret-scan backstop. Catches secrets even if the local pre-commit
+# hook is bypassed. Free for personal-account repos.
+name: gitleaks
+on:
+  push:
+  pull_request:
+  workflow_dispatch:
+jobs:
+  scan:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+        with:
+          fetch-depth: 0   # full history so historical leaks are caught
+      - uses: gitleaks/gitleaks-action@v2
+        env:
+          GITHUB_TOKEN: ${{ secrets.GITHUB_TOKEN }}

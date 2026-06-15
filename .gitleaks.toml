@@ -1,0 +1,14 @@
+# Gitleaks config for tcp-papermark.
+# Extends the default ruleset; add allowlist entries for known false positives.
+[extend]
+useDefault = true
+
+[allowlist]
+description = "Allowlisted paths (examples, lockfiles, fixtures)"
+paths = [
+  '''\.env\.example$''',
+  '''\.env\.production\.example$''',
+  '''(^|/)package-lock\.json$''',
+  '''(^|/)Pipfile\.lock$''',
+  '''(^|/)prisma/migrations/''',
+]

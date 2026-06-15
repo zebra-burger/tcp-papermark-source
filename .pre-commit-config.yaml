@@ -1,0 +1,9 @@
+# Run `pre-commit install` once after cloning to enable.
+# Blocks commits that contain detectable secrets.
+repos:
+  - repo: https://github.com/gitleaks/gitleaks
+    rev: v8.21.2
+    hooks:
+      - id: gitleaks
+        name: Detect hardcoded secrets (Gitleaks)
+        # Uses .gitleaks.toml in repo root for the allowlist.

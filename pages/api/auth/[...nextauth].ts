@@ -1,0 +1,265 @@
+import { NextApiRequest, NextApiResponse } from "next";
+
+import { checkRateLimit, rateLimiters } from "@/ee/features/security";
+import { PrismaAdapter } from "@next-auth/prisma-adapter";
+import NextAuth, { type NextAuthOptions } from "next-auth";
+import EmailProvider from "next-auth/providers/email";
+
+import { identifyUser, trackAnalytics } from "@/lib/analytics";
+import { isAllowedLoginEmail } from "@/lib/auth/allowlist";
+import { dub } from "@/lib/dub";
+import { isBlacklistedEmail } from "@/lib/edge-config/blacklist";
+import { sendVerificationRequestEmail } from "@/lib/emails/send-verification-request";
+import { sendWelcomeEmail } from "@/lib/emails/send-welcome";
+import prisma from "@/lib/prisma";
+import { CreateUserEmailProps, CustomUser } from "@/lib/types";
+import { subscribe } from "@/lib/unsend";
+import { log } from "@/lib/utils";
+import { generateChecksum } from "@/lib/utils/generate-checksum";
+import { getIpAddress } from "@/lib/utils/ip";
+
+// Optional cross-subdomain cookie domain (e.g. ".example.com"). Leave unset
+// for a host-only cookie, which is correct for a single-domain deployment
+// like docs.theclaritypractice.asia. Never hardcode a domain here — a wrong
+// value makes the browser drop the session cookie → infinite login redirect.
+const COOKIE_DOMAIN = process.env.AUTH_COOKIE_DOMAIN || undefined;
+// Use secure, prefixed cookies whenever the app is served over HTTPS (incl.
+// self-hosted behind a TLS proxy). This must match getToken()'s default
+// secureCookie behaviour in middleware, otherwise the session cookie is
+// written under one name and read under another → infinite login redirect.
+const USE_SECURE_COOKIES = (process.env.NEXTAUTH_URL ?? "").startsWith(
+  "https://",
+);
+
+function getMainDomainUrl(): string {
+  if (process.env.NODE_ENV === "development") {
+    return process.env.NEXTAUTH_URL || "http://localhost:3000";
+  }
+  return process.env.NEXTAUTH_URL || "https://app.papermark.com";
+}
+
+// This function can run for a maximum of 180 seconds
+export const config = {
+  maxDuration: 180,
+};
+
+export const authOptions: NextAuthOptions = {
+  pages: {
+    error: "/login",
+  },
+  providers: [
+    EmailProvider({
+      async sendVerificationRequest({ identifier, url }) {
+        // Restrict sign-in to the configured allowlist — never email a link
+        // to an address that isn't permitted to sign in. Throw (rather than
+        // return silently) so NextAuth surfaces a sign-in error instead of a
+        // false "check your inbox" confirmation, and record the attempt.
+        if (!isAllowedLoginEmail(identifier)) {
+          await log({
+            message: `Blocked sign-in attempt for non-allowlisted email: ${identifier}`,
+            type: "info",
+          });
+          throw new Error("AccessDenied");
+        }
+
+        const hasValidNextAuthUrl = !!process.env.NEXTAUTH_URL;
+        let finalUrl = url;
+
+        if (!hasValidNextAuthUrl) {
+          const mainDomainUrl = getMainDomainUrl();
+          const urlObj = new URL(url);
+          const mainDomainObj = new URL(mainDomainUrl);
+          urlObj.hostname = mainDomainObj.hostname;
+          urlObj.protocol = mainDomainObj.protocol;
+          urlObj.port = mainDomainObj.port || "";
+
+          finalUrl = urlObj.toString();
+        }
+
+        if (process.env.NODE_ENV === "development") {
+          const checksum = generateChecksum(finalUrl);
+          const verificationUrlParams = new URLSearchParams({
+            verification_url: finalUrl,
+            checksum,
+          });
+
+          const baseUrl = hasValidNextAuthUrl
+            ? process.env.NEXTAUTH_URL
+            : getMainDomainUrl();
+
+          const verificationUrl = `${baseUrl}/verify?${verificationUrlParams}`;
+          console.log("[Login URL]", verificationUrl);
+          return;
+        } else {
+          await sendVerificationRequestEmail({
+            url: finalUrl,
+            email: identifier,
+          });
+        }
+      },
+    }),
+  ],
+  adapter: PrismaAdapter(prisma),
+  session: { strategy: "jwt", maxAge: 30 * 24 * 60 * 60 }, // 30 days
+  cookies: {
+    sessionToken: {
+      name: `${USE_SECURE_COOKIES ? "__Secure-" : ""}next-auth.session-token`,
+      options: {
+        httpOnly: true,
+        sameSite: "lax",
+        path: "/",
+        // When working on localhost, the cookie domain must be omitted entirely (https://stackoverflow.com/a/1188145)
+        domain: COOKIE_DOMAIN,
+        secure: USE_SECURE_COOKIES,
+      },
+    },
+  },
+  callbacks: {
+    jwt: async (params) => {
+      const { token, user, trigger } = params;
+      if (!token.email) {
+        return {};
+      }
+      if (user) {
+        token.user = user;
+      }
+      // refresh the user data
+      if (trigger === "update") {
+        const user = token?.user as CustomUser;
+        const refreshedUser = await prisma.user.findUnique({
+          where: { id: user.id },
+        });
+        if (refreshedUser) {
+          token.user = refreshedUser;
+        } else {
+          return {};
+        }
+
+        if (refreshedUser?.email !== user.email) {
+          // if user has changed email, delete all accounts for the user
+          if (user.id && refreshedUser.email) {
+            await prisma.account.deleteMany({
+              where: { userId: user.id },
+            });
+          }
+        }
+      }
+      return token;
+    },
+    session: async ({ session, token }) => {
+      (session.user as CustomUser) = {
+        id: token.sub,
+        // @ts-ignore
+        ...(token || session).user,
+      };
+      return session;
+    },
+  },
+  events: {
+    async createUser(message) {
+      const params: CreateUserEmailProps = {
+        user: {
+          name: message.user.name,
+          email: message.user.email,
+        },
+      };
+
+      await identifyUser(message.user.email ?? message.user.id);
+      await trackAnalytics({
+        event: "User Signed Up",
+        email: message.user.email,
+        userId: message.user.id,
+      });
+
+      await sendWelcomeEmail(params);
+
+      if (message.user.email) {
+        await subscribe(message.user.email);
+      }
+    },
+  },
+};
+
+const getAuthOptions = (req: NextApiRequest): NextAuthOptions => {
+  return {
+    ...authOptions,
+    callbacks: {
+      ...authOptions.callbacks,
+      signIn: async ({ user }) => {
+        if (
+          !user.email ||
+          !isAllowedLoginEmail(user.email) ||
+          (await isBlacklistedEmail(user.email))
+        ) {
+          await identifyUser(user.email ?? user.id);
+          await trackAnalytics({
+            event: "User Sign In Attempted",
+            email: user.email ?? undefined,
+            userId: user.id,
+          });
+          return false;
+        }
+
+        // Apply rate limiting for signin attempts
+        try {
+          if (req) {
+            const clientIP = getIpAddress(req.headers);
+            const rateLimitResult = await checkRateLimit(
+              rateLimiters.auth,
+              clientIP,
+            );
+
+            if (!rateLimitResult.success) {
+              log({
+                message: `Rate limit exceeded for IP ${clientIP} during signin attempt`,
+                type: "error",
+              });
+              return false; // Block the signin
+            }
+          }
+        } catch (error) {}
+
+        return true;
+      },
+    },
+    events: {
+      ...authOptions.events,
+      signIn: async (message) => {
+        // Identify and track sign-in without blocking the event flow
+        await Promise.allSettled([
+          identifyUser(message.user.email ?? message.user.id),
+          trackAnalytics({
+            event: "User Signed In",
+            email: message.user.email,
+          }),
+        ]);
+
+        if (message.isNewUser) {
+          const { dub_id } = req.cookies;
+          // Only fire lead event if Dub is enabled
+          if (dub_id && process.env.DUB_API_KEY) {
+            try {
+              await dub.track.lead({
+                clickId: dub_id,
+                eventName: "Sign Up",
+                customerExternalId: message.user.id,
+                customerName: message.user.name,
+                customerEmail: message.user.email,
+                customerAvatar: message.user.image ?? undefined,
+              });
+            } catch (err) {
+              console.error("dub.track.lead failed", err);
+            }
+          }
+        }
+      },
+    },
+  };
+};
+
+export default async function handler(
+  req: NextApiRequest,
+  res: NextApiResponse,
+) {
+  return NextAuth(req, res, getAuthOptions(req));
+}

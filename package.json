@@ -20,7 +20,7 @@
     "dev:prisma": "npx prisma generate && npx prisma migrate deploy"
   },
   "dependencies": {
-    "@ai-sdk/openai": "^2.0.88",
+    "@ai-sdk/openai": "^3.0.71",
     "@ai-sdk/react": "^2.0.118",
     "@aws-sdk/client-lambda": "^3.956.0",
     "@aws-sdk/client-s3": "^3.956.0",
